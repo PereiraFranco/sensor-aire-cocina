@@ -1,0 +1,996 @@
+############################################################
+#                                                          #
+#                  NEXO COCINA                             #
+#         Sensor Ambiental Inteligente ESP32-C6            #
+#                                                          #
+#  Hardware                                                #
+#  --------                                                #
+#  • ESP32-C6 Super Mini                                   #
+#  • BME680 (I²C)                                          #
+#  • MCP1700 3.3V                                          #
+#  • TP4056                                                #
+#  • 18650 Li-Ion x2                                       #
+#                                                          #
+#  Firmware                                                #
+#  --------                                                #
+#  • ESPHome 2026.7.x                                      #
+#  • Framework ESP-IDF                                     #
+#                                                          #
+############################################################
+
+############################################################
+# CONFIGURACIÓN DEL PROYECTO
+############################################################
+
+substitutions:
+
+  #########################################
+  # IDENTIFICACIÓN
+  #########################################
+
+  device_name: nexo-cocina
+
+  friendly_name: Nexo Cocina
+
+  #########################################
+  # RED
+  #########################################
+
+  ip: !secret nexo_cocina_ip
+
+  ############################################################
+  # LOGGING
+  ############################################################
+  # Durante desarrollo: cambiar a DEBUG a mano.
+  # En producción (batería): dejarlo en WARN.
+
+  log_level: WARN
+
+  #########################################
+  # TIEMPOS
+  #########################################
+
+  # Duración máxima que el dispositivo permanece despierto.
+  # Ahora es solo una RED DE SEGURIDAD: el flujo normal entra
+  # a deep sleep apenas se publican los sensores (ver on_boot),
+  # mucho antes de llegar a este límite.
+  run_time: 45s
+
+  sleep_time: 10min
+
+  # Tiempo máximo de espera para conectar WiFi antes de
+  # abortar el ciclo y volver a dormir (ahorra batería si
+  # el router no responde).
+  wifi_timeout: 15s
+
+  # Intervalo de lectura/publicación de los sensores que se leen
+  # solos (BME680 y WiFi RSSI) DURANTE la ventana en la que el
+  # dispositivo está despierto. No tiene relación con sleep_time:
+  # solo debe ser lo bastante corto para que dispare al menos una
+  # vez dentro de run_time. Los sensores derivados (IAQ, VOC,
+  # tendencia, batería, etc.) no usan intervalo: se calculan en
+  # cadena apenas llega la lectura de la que dependen (on_value).
+  sample_interval: 10s
+
+  #########################################
+  # AJUSTES
+  #########################################
+
+  temperature_offset: "0.0"
+
+  battery_low: "20"
+
+  battery_critical: "10"
+
+  # "Versión" de la baseline del gas. Si cambias este número (por
+  # ejemplo de 2 a 3) y subes el firmware, en el siguiente
+  # despertar se borra la baseline aprendida y el IAQ vuelve a
+  # aprender desde cero. Úsalo si mueves el sensor de lugar o si
+  # la baseline quedó contaminada (ej.: pruebas con el ESP32
+  # siempre despierto, que dan lecturas de gas muy distintas a las
+  # de deep sleep).
+  baseline_reset: "2"
+
+  # Pin ADC conectado al punto medio del divisor resistivo de
+  # batería. Canales ADC1 válidos en el C6: GPIO0-GPIO6 (GPIO6 y
+  # GPIO7 ya están usados por el bus I2C). AJUSTAR según tu
+  # cableado real.
+  battery_voltage_pin: GPIO4
+
+  # Pin digital que controla la base del BC547B (a través de R1
+  # = 10kΩ). El BC547B a su vez controla la base del 2N3906 que
+  # habilita/corta el divisor de batería (ver comentario en el
+  # output: más abajo). Cualquier GPIO libre sirve, no necesita
+  # ser ADC. AJUSTAR según tu cableado real.
+  battery_switch_pin: GPIO3
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: Sensor ambiental inteligente con BME680
+  project:
+    name: franco.nexo_cocina
+    version: "1.0.0"
+
+  ############################################################
+  # SECUENCIA PRINCIPAL DEL CICLO DE MEDICIÓN
+  ############################################################
+  # Despierta -> conecta WiFi (con timeout) -> espera a que el
+  # BME680 lea y el IAQ (y todo lo que depende de él) se
+  # publiquen -> duerme inmediatamente.
+  # Si el WiFi no conecta dentro de wifi_timeout, duerme sin
+  # publicar nada (evita gastar batería esperando en vano).
+
+  on_boot:
+    priority: -100
+    then:
+      # Reinicio único de la baseline del gas (ver baseline_reset en
+      # las sustituciones). Corre una sola vez por cada valor nuevo
+      # de baseline_reset; en los demás arranques no hace nada.
+      - if:
+          condition:
+            lambda: 'return id(baseline_version) != ${baseline_reset};'
+          then:
+            - globals.set:
+                id: gas_baseline
+                value: "0"
+            - globals.set:
+                id: ultimo_gas
+                value: "0"
+            - globals.set:
+                id: iaq_filtrado
+                value: "100"
+            - globals.set:
+                id: baseline_version
+                value: "${baseline_reset}"
+
+      # Habilita el divisor de batería. C3 (100 nF) en el pin del ADC
+      # tarda unos 25 ms en estabilizarse, por eso se espera 100 ms
+      # antes de forzar la lectura.     
+      - output.turn_on: bateria_switch
+        
+      # Da un instante para que el divisor se estabilice y fuerza
+      # una lectura ahora, en vez de esperar el siguiente intervalo.
+      - delay: 100ms
+      - component.update: bateria_voltaje
+      
+      - wait_until:
+          timeout: ${wifi_timeout}
+          condition:
+            wifi.connected:
+
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            # Espera a que el BME680 haya publicado temperatura y
+            # humedad. Son la base del cálculo de IAQ (y valores que
+            # de por sí queremos garantizar publicados antes de
+            # dormir); sin este chequeo, si gas_resistance llegara a
+            # dispararse antes de que la humedad esté lista, el
+            # cálculo de IAQ se contaminaría con NaN — y como
+            # iaq_filtrado persiste entre ciclos, quedaría roto para
+            # siempre, no solo ese ciclo.
+            - wait_until:
+                timeout: 15s
+                condition:
+                  lambda: 'return !isnan(id(temperatura).state) && !isnan(id(humedad).state);'
+
+            - wait_until:
+                timeout: 10s
+                condition:
+                  lambda: 'return !isnan(id(iaq_estimado).state);'
+                # Cuando esta condición se cumple, la cadena on_value
+                # encadenada desde "Resistencia del Gas" -> "IAQ Estimado"
+                # -> (VOC, Tendencia, Estado, Baseline) ya
+                # terminó de correr de forma sincrónica, así que todo
+                # queda publicado con datos frescos del ciclo actual.
+
+            # Igual que con el IAQ: espera a que la batería se haya
+            # leído y a que su cadena (porcentaje, estado, alertas)
+            # haya terminado de correr, antes de dormir.
+            - wait_until:
+                timeout: 10s
+                condition:
+                  lambda: 'return !isnan(id(bateria_porcentaje).state);'
+
+            # Corta el divisor apenas terminamos de leerlo. No es
+            # estrictamente necesario (el pull-up/pull-down del
+            # circuito ya lo garantiza durante el deep sleep real),
+            # pero evita cualquier fuga extra si el ciclo se
+            # extendiera más de lo normal por algún motivo.
+            - output.turn_off: bateria_switch
+
+            - script.execute: dormir
+
+          else:
+            - output.turn_off: bateria_switch
+            - logger.log: "Sin conexión WiFi - durmiendo para ahorrar batería"
+            - deep_sleep.enter: deep_sleep_control
+
+esp32:
+  board: esp32-c6-devkitc-1
+
+  framework:
+    type: esp-idf
+
+############################################################
+# LOGGER
+############################################################
+
+logger:
+  level: ${log_level}
+
+############################################################
+# API
+############################################################
+
+# Enable Home Assistant API
+# La clave vive en secrets.yaml (ver secrets.example.yaml).
+api:
+  encryption:
+    key: !secret nexo_cocina_api_key
+
+############################################################
+# OTA
+############################################################
+
+# La contraseña vive en secrets.yaml (ver secrets.example.yaml).
+ota:
+  - platform: esphome
+    password: !secret nexo_cocina_ota_password
+
+############################################################
+# WIFI
+############################################################
+
+wifi:
+
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  fast_connect: true
+
+  # NONE en vez de LIGHT: LIGHT está pensado para dispositivos
+  # que quedan conectados por períodos largos y agrega
+  # negociación extra. Acá queremos conectar y desconectar lo
+  # más rápido posible, así que no ayuda.
+  power_save_mode: NONE
+
+  manual_ip:
+    static_ip: ${ip}
+    gateway: !secret red_gateway
+    subnet: !secret red_subnet
+
+# Nota: se quitó el fallback ap: + captive_portal: que traía el
+# código original. Con wifi_timeout en 15s, el dispositivo se
+# duerme casi enseguida si el WiFi falla, así que no da tiempo
+# real a conectarse al AP de emergencia y completar el portal.
+# Si necesitas cambiar las credenciales WiFi, reflashea por USB.
+
+############################################################
+# I2C
+############################################################
+
+i2c:
+
+  id: bus_i2c
+
+  sda: GPIO6
+
+  scl: GPIO7
+
+  # false porque la dirección del BME680 (0x77) ya está fija y
+  # confirmada. Escanear el bus en cada despertar solo agrega
+  # tiempo despierto sin ningún beneficio en producción. Volver
+  # a "true" temporalmente si conectas otro sensor para ubicarlo.
+  scan: false
+
+  frequency: 100kHz
+
+############################################################
+# SALIDAS DIGITALES
+############################################################
+
+output:
+
+  ############################################################
+  # SWITCH DE BATERÍA (BC547B + 2N3906)
+  ############################################################
+  # Corta el divisor resistivo de la batería cuando no se está
+  # midiendo, para no gastar corriente en él durante el deep
+  # sleep. Circuito (dos transistores, corte limpio en todo el
+  # rango de carga):
+  #
+  #   BC547B (NPN, Q2):
+  #     Base   <- R1 (10k) <- este pin GPIO
+  #     Base   -> R2 (100k) -> GND   (pull-down: Q2 apagado si
+  #                                   el GPIO queda flotando)
+  #     Emisor -> GND
+  #     Colector -> base de Q1
+  #
+  #   2N3906 (PNP, Q1):
+  #     Emisor  -> B+
+  #     Base    -> R3 (10k) -> B+   (pull-up: Q1 apagado por
+  #                                  defecto)
+  #     Base    -> colector de Q2
+  #     Colector -> arranque del divisor 100k/100k
+  #
+  # GPIO en HIGH -> Q2 conduce -> tira la base de Q1 a ~GND ->
+  # Q1 conduce -> divisor alimentado.
+  # GPIO en LOW, o flotando durante el deep sleep real -> Q2 y Q1
+  # apagados por los pull-down/pull-up -> divisor sin alimentar,
+  # sin fuga, independientemente del voltaje de la batería.
+
+  - platform: gpio
+    pin: ${battery_switch_pin}
+    id: bateria_switch
+
+############################################################
+# VARIABLES GLOBALES
+############################################################
+
+globals:
+
+  ############################################################
+  # BASELINE DEL GAS
+  ############################################################
+  # Una sola baseline, de aprendizaje lento (días), que
+  # representa el aire normal de la cocina. Se eliminó la
+  # baseline "rápida": estaba pensada para reaccionar en minutos
+  # y detectar eventos puntuales (cocinar, ventilar), pero con
+  # una lectura cada 10 min su factor de suavizado tardaba en
+  # realidad ~5.5 horas en reaccionar — igual de lenta que la
+  # baseline "lenta" en la práctica, sin cumplir su propósito.
+  # Además, el cálculo de IAQ siempre usó solo esta baseline.
+
+  - id: gas_baseline
+
+    type: float
+
+    restore_value: yes
+
+    initial_value: "0"
+
+  #########################################
+  # Versión de la baseline (ver baseline_reset)
+  #########################################
+
+  - id: baseline_version
+
+    type: int
+
+    restore_value: yes
+
+    initial_value: "0"
+
+  #########################################
+  # IAQ filtrado
+  #########################################
+
+  - id: iaq_filtrado
+
+    type: float
+
+    restore_value: yes
+
+    initial_value: "100"
+
+  #########################################
+  # VOC relativo
+  #########################################
+
+  - id: voc_relativo
+
+    type: float
+
+    restore_value: no
+
+    initial_value: "0"
+
+  ############################################################
+  # ÚLTIMA RESISTENCIA DEL GAS
+  ############################################################
+  # restore_value: yes es OBLIGATORIO con deep sleep. Solo hay
+  # una lectura por ciclo (~cada 10 min), así que "el gas
+  # anterior" tiene que sobrevivir el reinicio del deep sleep;
+  # si no, delta_gas queda congelado en 0 para siempre.
+
+  - id: ultimo_gas
+
+    type: float
+
+    restore_value: yes
+
+    initial_value: "0"
+
+  ############################################################
+  # DELTA DEL GAS
+  ############################################################
+
+  - id: delta_gas
+
+    type: float
+
+    restore_value: no
+
+    initial_value: "0"
+
+############################################################
+# INFORMACIÓN DEL DISPOSITIVO
+############################################################
+
+text_sensor:
+
+  - platform: version
+
+    name: "ESPHome"
+
+    entity_category: diagnostic
+
+  - platform: wifi_info
+
+    ip_address:
+      name: "IP"
+
+    ssid:
+      name: "SSID"
+
+    mac_address:
+      name: "MAC"
+
+  ############################################################
+  # TENDENCIA DEL AIRE
+  ############################################################
+
+  - platform: template
+
+    id: tendencia_aire
+
+    name: "Tendencia del Aire"
+
+    icon: mdi:chart-line
+
+    lambda: |-
+
+      if (fabs(id(delta_gas)) < 300)
+        return {"Estable"};
+
+      if (id(delta_gas) > 0)
+        return {"Mejorando"};
+
+      return {"Empeorando"};
+
+    update_interval: never   # se calcula en cadena (ver iaq_estimado)
+
+  ############################################################
+  # ESTADO DEL SENSOR
+  ############################################################
+
+  - platform: template
+
+    id: estado_sensor
+
+    name: "Estado del Sensor"
+
+    icon: mdi:brain
+
+    lambda: |-
+
+      if (id(gas_baseline) == 0)
+        return {"Inicializando"};
+
+      // Antes comparaba baseline rápida vs lenta; ahora que la
+      // rápida no existe, se usa directamente el VOC relativo
+      // del ciclo actual. Umbral orientativo: ajustar con datos
+      // reales de la cocina.
+      if (id(voc_relativo) > 15)
+        return {"Detectando VOC"};
+
+      return {"Calibrado"};
+
+    update_interval: never   # se calcula en cadena (ver iaq_estimado)
+
+  ############################################################
+  # ESTADO DE LA BATERÍA
+  ############################################################
+
+  - platform: template
+
+    id: estado_bateria
+
+    name: "Estado de la Batería"
+
+    icon: mdi:battery-heart-variant
+
+    lambda: |-
+
+      float pct = id(bateria_porcentaje).state;
+
+      if (isnan(pct))
+        return {"Inicializando"};
+
+      if (pct <= ${battery_critical})
+        return {"Crítica"};
+
+      if (pct <= ${battery_low})
+        return {"Baja"};
+
+      return {"Normal"};
+
+    update_interval: never   # se calcula en cadena (ver bateria_voltaje)
+
+############################################################
+# SENSORES DE DIAGNÓSTICO
+############################################################
+
+sensor:
+
+  - platform: wifi_signal
+
+    id: wifi_rssi
+
+    name: "WiFi RSSI"
+
+    # Antes usaba diagnostic_interval (1h), que nunca llegaba a
+    # dispararse porque el dispositivo solo está despierto unos
+    # segundos por ciclo. Con deep sleep, el "intervalo real" de
+    # diagnóstico ya lo impone sleep_time (10 min entre ciclos),
+    # así que se alinea con sample_interval para que sí publique.
+    update_interval: ${sample_interval}
+
+    entity_category: diagnostic
+
+  ############################################################
+  # BME680
+  ############################################################
+
+  - platform: bme680
+
+    address: 0x77
+
+    i2c_id: bus_i2c
+
+    update_interval: ${sample_interval}
+
+    temperature:
+      id: temperatura
+
+      name: "Temperatura"
+
+      oversampling: 16x
+
+      filters:
+        - offset: ${temperature_offset}
+
+        - median:
+            window_size: 5
+            send_every: 1
+
+        - round: 1
+
+    pressure:
+      id: presion
+
+      name: "Presión"
+
+      oversampling: 16x
+
+      filters:
+        - round: 1
+
+    humidity:
+      id: humedad
+
+      name: "Humedad"
+
+      oversampling: 16x
+
+      filters:
+        - median:
+            window_size: 5
+            send_every: 1
+
+        - round: 1
+
+    gas_resistance:
+      id: resistencia_gas
+
+      name: "Resistencia del Gas"
+
+      filters:
+        - median:
+            window_size: 5
+            send_every: 1
+
+      # Dispara el recálculo de IAQ apenas hay una lectura nueva,
+      # en vez de confiar en que "IAQ Estimado" haga polling con el
+      # mismo update_interval y por casualidad corra después.
+      on_value:
+        then:
+          - component.update: iaq_estimado
+
+  ############################################################
+  # BASELINE (VISIBLE)
+  ############################################################
+
+  - platform: template
+
+    id: sensor_baseline
+
+    name: "Gas Baseline"
+
+    unit_of_measurement: "Ω"
+
+    accuracy_decimals: 0
+
+    lambda: |-
+      return id(gas_baseline);
+
+    update_interval: never   # se calcula en cadena (ver iaq_estimado)
+
+  ############################################################
+  # VOC RELATIVO
+  ############################################################
+
+  - platform: template
+
+    id: voc_index
+
+    name: "VOC Relativo"
+
+    unit_of_measurement: "%"
+
+    accuracy_decimals: 1
+
+    lambda: |-
+
+      if (id(gas_baseline) <= 0)
+        return 0.0;
+
+      float ratio =
+          id(resistencia_gas).state /
+          id(gas_baseline);
+
+      float voc =
+          (1.0 - ratio) * 100.0;
+
+      if (voc < 0)
+        voc = 0;
+
+      if (voc > 100)
+        voc = 100;
+
+      id(voc_relativo) = voc;
+
+      return voc;
+
+    update_interval: never   # se calcula en cadena (ver iaq_estimado)
+
+  ############################################################
+  # IAQ ESTIMADO
+  ############################################################
+
+  - platform: template
+
+    id: iaq_estimado
+
+    name: "IAQ Estimado"
+
+    icon: mdi:air-filter
+
+    unit_of_measurement: "%"
+
+    accuracy_decimals: 0
+
+    lambda: |-
+
+      if (isnan(id(resistencia_gas).state))
+        return {};
+
+      float gas = id(resistencia_gas).state;
+
+      if (gas <= 0)
+        return {};
+
+      // Segunda capa de protección (además de la espera en on_boot):
+      // si la humedad todavía no está lista, no seguir. Sin este
+      // chequeo, un NaN acá contaminaría iaq_filtrado de forma
+      // permanente, ya que persiste entre ciclos de deep sleep.
+      if (isnan(id(humedad).state))
+        return {};
+
+       /******************************************************
+       * Inicialización
+       ******************************************************/
+
+      if (id(gas_baseline) == 0)
+      {
+          id(gas_baseline) = gas;
+      }
+
+      /******************************************************
+       * Baseline (aprendizaje lento, días)
+       ******************************************************/
+
+      if (gas > id(gas_baseline))
+      {
+          id(gas_baseline) =
+              id(gas_baseline) * 0.999 +
+              gas * 0.001;
+      }
+
+      /******************************************************
+       * SCORE DEL GAS
+       ******************************************************/
+
+      float ratio =
+          gas / id(gas_baseline);
+
+      if (ratio > 1.20)
+        ratio = 1.20;
+
+      if (ratio < 0.20)
+        ratio = 0.20;
+
+      float gas_score =
+          ((ratio - 0.20) /
+          (1.20 - 0.20))
+          * 75.0;
+
+      /******************************************************
+       * SCORE HUMEDAD
+       ******************************************************/
+
+      float h = id(humedad).state;
+
+      float humidity_score = 0;
+
+      if (h >= 40 && h <= 60)
+      {
+        humidity_score = 25;
+      }
+
+      else if (h < 40)
+      {
+        humidity_score =
+            (h / 40.0)
+            * 25.0;
+      }
+
+      else
+      {
+        humidity_score =
+            ((100 - h) / 40.0)
+            * 25.0;
+      }
+
+      /******************************************************
+       * IAQ
+       ******************************************************/
+
+      float iaq =
+          gas_score +
+          humidity_score;
+
+      if (iaq < 0)
+        iaq = 0;
+
+      if (iaq > 100)
+        iaq = 100;
+
+      /******************************************************
+       * FILTRO EXPONENCIAL
+       ******************************************************/
+
+      id(iaq_filtrado) =
+          id(iaq_filtrado) * 0.80 +
+          iaq * 0.20;
+
+      /******************************************************
+      * DELTA DEL GAS
+      ******************************************************/
+
+      if (id(ultimo_gas) != 0)
+      {
+          id(delta_gas) =
+              gas - id(ultimo_gas);
+      }
+
+      id(ultimo_gas) = gas;
+            return id(iaq_filtrado);
+
+    # Sin polling propio: solo se calcula cuando llega una lectura
+    # nueva del BME680 (on_value de "Resistencia del Gas"). Si además
+    # corriera por intervalo, en la misma ventana despierta podría
+    # ejecutarse dos veces con el mismo gas, y la segunda dejaría
+    # delta_gas = 0 ("Tendencia: Estable") aunque el aire haya cambiado.
+    update_interval: never
+
+    # Todo lo que depende de gas_baseline / delta_gas recién
+    # calculados se actualiza inmediatamente después, en orden
+    # garantizado (en vez de depender de que el scheduler los
+    # llame "por casualidad" después de este).
+    on_value:
+      then:
+        - component.update: voc_index
+        - component.update: tendencia_aire
+        - component.update: estado_sensor
+        - component.update: sensor_baseline
+
+  ############################################################
+  # BATERÍA - VOLTAJE
+  ############################################################
+  # Divisor resistivo 100k/100k: el ADC ve la mitad del voltaje
+  # real de la batería (máx. ~2.1V con batería llena a 4.2V).
+  # "multiply: 1.98" compensa el divisor (y la pequeña caída del
+  # PNP) para publicar el voltaje REAL de la batería, no el del pin.
+  # Calibrado contra multímetro: 4.00 V reales / 2.02 V en el pin.
+
+  - platform: adc
+
+    pin: ${battery_voltage_pin}
+
+    id: bateria_voltaje
+
+    name: "Voltaje de Batería"
+
+    update_interval: never
+
+    samples: 16
+
+    attenuation: 12db
+
+    unit_of_measurement: "V"
+
+    accuracy_decimals: 2
+
+    device_class: voltage
+
+    entity_category: diagnostic
+
+    filters:
+      - multiply: 1.98
+
+    # Dispara el recálculo de todo lo derivado de la batería
+    # apenas hay una lectura nueva, mismo patrón que gas_resistance.
+    # No incluye bateria_baja/bateria_critica: al ser binary_sensor
+    # template, reevalúan su lambda solas en cada loop(), muchas
+    # veces por segundo — no aceptan ser forzadas con component.update.
+    on_value:
+      then:
+        - component.update: bateria_porcentaje
+        - component.update: estado_bateria
+
+  ############################################################
+  # BATERÍA - PORCENTAJE
+  ############################################################
+  # Estimación por curva de descarga típica de Li-ion (18650, 1
+  # celda). Es una aproximación por voltaje, no tan precisa como
+  # un fuel gauge dedicado (ej. MAX17048) que integra corriente,
+  # pero es razonable sin hardware adicional. Se puede recalibrar
+  # ajustando los puntos si notas desvíos con el uso real.
+
+  - platform: template
+
+    id: bateria_porcentaje
+
+    name: "Porcentaje de Batería"
+
+    unit_of_measurement: "%"
+
+    accuracy_decimals: 0
+
+    device_class: battery
+
+    lambda: |-
+
+      float v = id(bateria_voltaje).state;
+
+      if (isnan(v))
+        return {};
+
+      float pct;
+
+      if (v >= 4.20)      pct = 100;
+      else if (v >= 4.06) pct = 90 + (v - 4.06) * (100 - 90) / (4.20 - 4.06);
+      else if (v >= 3.98) pct = 80 + (v - 3.98) * (90 - 80) / (4.06 - 3.98);
+      else if (v >= 3.92) pct = 70 + (v - 3.92) * (80 - 70) / (3.98 - 3.92);
+      else if (v >= 3.87) pct = 60 + (v - 3.87) * (70 - 60) / (3.92 - 3.87);
+      else if (v >= 3.82) pct = 50 + (v - 3.82) * (60 - 50) / (3.87 - 3.82);
+      else if (v >= 3.79) pct = 40 + (v - 3.79) * (50 - 40) / (3.82 - 3.79);
+      else if (v >= 3.77) pct = 30 + (v - 3.77) * (40 - 30) / (3.79 - 3.77);
+      else if (v >= 3.74) pct = 20 + (v - 3.74) * (30 - 20) / (3.77 - 3.74);
+      else if (v >= 3.68) pct = 10 + (v - 3.68) * (20 - 10) / (3.74 - 3.68);
+      else if (v >= 3.45) pct =  5 + (v - 3.45) * (10 -  5) / (3.68 - 3.45);
+      else if (v >= 3.00) pct =      (v - 3.00) *  5        / (3.45 - 3.00);
+      else pct = 0;
+
+      if (pct < 0)
+        pct = 0;
+
+      if (pct > 100)
+        pct = 100;
+
+      return pct;
+
+    update_interval: never   # se calcula en cadena (ver bateria_voltaje)
+
+############################################################
+# BATERÍA - ALERTAS
+############################################################
+# A diferencia de los eventos de aire que se descartaron, esto sí
+# tiene sentido como binary_sensor con deep sleep: la batería
+# cambia en días/semanas, no en minutos, así que una lectura cada
+# ~10 min es más que suficiente para que sea confiable. Pensados
+# para disparar automatizaciones/notificaciones en HA.
+
+binary_sensor:
+
+  ############################################################
+  # BATERÍA BAJA
+  ############################################################
+
+  - platform: template
+
+    id: bateria_baja
+
+    name: "Batería Baja"
+
+    device_class: battery
+
+    lambda: |-
+
+      float pct = id(bateria_porcentaje).state;
+
+      if (isnan(pct))
+        return {};
+
+      return pct <= ${battery_low};
+
+  ############################################################
+  # BATERÍA CRÍTICA
+  ############################################################
+
+  - platform: template
+
+    id: bateria_critica
+
+    name: "Batería Crítica"
+
+    device_class: battery
+
+    lambda: |-
+
+      float pct = id(bateria_porcentaje).state;
+
+      if (isnan(pct))
+        return {};
+
+      return pct <= ${battery_critical};
+
+
+############################################################
+# DEEP SLEEP
+############################################################
+
+deep_sleep:
+
+  id: deep_sleep_control
+
+  run_duration: ${run_time}
+
+  sleep_duration: ${sleep_time}
+
+script:
+
+  - id: dormir
+
+    mode: restart
+
+    then:
+
+      - delay: 5s
+
+      - deep_sleep.enter:
+          id: deep_sleep_control
